@@ -152,40 +152,40 @@ public class PulsarTopicConsumer<T> : ITopicConsumer<T> where T : ITopicMessage,
 
     private async Task AckAsync(params MessageContext<T>[] messages)
     {
-        if (messages?.Any() != true) return;
-        var tasks = messages
-            .AsParallel()
-            .Select(async message =>
-            {
+        var messageIds = TakeUnacked(messages);
+        if (messageIds.Count == 0) return;
 
-                var unackedMessage = _unackedMessages[message.TopicData.Id];
-                await _consumer.AcknowledgeAsync(unackedMessage.MessageId);
-                _unackedMessages.Remove(message.TopicData.Id);
-            })
-            .ToArray();
-
-        await Task.WhenAll(tasks);
+        await _consumer.AcknowledgeAsync(messageIds);
     }
 
     private async Task NackAsync(params MessageContext<T>[] messages)
     {
-        if (messages?.Any() != true) return;
-        var tasks = messages
-            .AsParallel()
-            .Select(async message =>
-            {
-                var unackedMessage = _unackedMessages[message.TopicData.Id];
+        var messageIds = TakeUnacked(messages);
+        if (messageIds.Count == 0) return;
 
-                if (_config.RedeliverFailedMessages)
-                    await _consumer.NegativeAcknowledge(unackedMessage.MessageId);
-                else
-                    await _consumer.AcknowledgeAsync(unackedMessage.MessageId);
+        if (_config.RedeliverFailedMessages)
+            await Task.WhenAll(messageIds.Select(id => _consumer.NegativeAcknowledge(id)));
+        else
+            await _consumer.AcknowledgeAsync(messageIds);
+    }
 
-                _unackedMessages.Remove(message.TopicData.Id);
-            })
-            .ToArray();
+    /// <summary>
+    /// Removes the messages from the unacked set on the calling thread, before anything is sent:
+    /// the set is a plain <see cref="Dictionary{TKey,TValue}"/> and must not be touched from
+    /// concurrent continuations. Messages it no longer holds are skipped: already finalized (a
+    /// failed batch is nacked whole after part of it was acked), listed twice, or delivered by a
+    /// consumer that has since been replaced.
+    /// </summary>
+    private List<MessageId> TakeUnacked(MessageContext<T>[] messages)
+    {
+        var messageIds = new List<MessageId>(messages?.Length ?? 0);
+        if (messages == null) return messageIds;
 
-        await Task.WhenAll(tasks);
+        foreach (var message in messages)
+            if (_unackedMessages.Remove(message.TopicData.Id, out var unacked))
+                messageIds.Add(unacked.MessageId);
+
+        return messageIds;
     }
 
     private async Task<IConsumer<T>> GetConsumerAsync()
