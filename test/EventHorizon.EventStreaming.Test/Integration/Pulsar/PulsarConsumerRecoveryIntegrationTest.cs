@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using EventHorizon.Abstractions.Models;
@@ -56,6 +57,42 @@ public class PulsarConsumerRecoveryIntegrationTest(ITestOutputHelper outputHelpe
         Assert.NotNull(batch);
         Assert.Equal("stream-1", Assert.Single(batch).Data.StreamId);
         await consumer.FinalizeBatchAsync(batch, []);
+    }
+
+    /// <summary>
+    /// When finalizing a batch throws part way, the subscription nacks the whole batch. The
+    /// messages that were already acked must be skipped, not fail the nack.
+    /// </summary>
+    [Fact]
+    public async Task NackingAnAlreadyAckedBatchSkipsFinalizedMessages()
+    {
+        var factory = _host.Services.GetRequiredService<IStreamFactory>();
+        await using var consumer = (PulsarTopicConsumer<Event>)factory.CreateConsumer(new SubscriptionConfig<Event>
+        {
+            Topics = [GetTopic()],
+            SubscriptionName = $"finalize_{_topicSuffix}",
+            SubscriptionType = SubscriptionType.KeyShared,
+            IsBeginning = true,
+            BatchSize = 100,
+            NoBatchDelay = TimeSpan.FromMilliseconds(10)
+        });
+        await consumer.InitAsync();
+
+        var publisher = _host.Services.GetRequiredService<StreamingClient>().CreatePublisher<Event>()
+            .AddStream<Feed1PriceChanged>(_topicSuffix)
+            .Build();
+        for (var i = 1; i <= 50; i++)
+            await publisher.PublishAsync(new Event($"stream-{i}", 1, new Feed1PriceChanged($"stream-{i}", i)));
+
+        var batch = new List<MessageContext<Event>>();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (batch.Count < 50 && !timeout.IsCancellationRequested)
+            batch.AddRange(await consumer.NextBatchAsync(timeout.Token) ?? []);
+        var messages = batch.ToArray();
+
+        Assert.Equal(50, messages.Length);
+        await consumer.FinalizeBatchAsync([.. messages, .. messages], messages[..10]);
+        await consumer.FinalizeBatchAsync([], messages);
     }
 
     private string GetTopic() =>
