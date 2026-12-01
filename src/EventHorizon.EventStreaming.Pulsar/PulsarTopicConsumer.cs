@@ -155,7 +155,7 @@ public class PulsarTopicConsumer<T> : ITopicConsumer<T> where T : ITopicMessage,
         var messageIds = TakeUnacked(messages);
         if (messageIds.Count == 0) return;
 
-        await _consumer.AcknowledgeAsync(messageIds);
+        await AcknowledgeAllAsync(messageIds);
     }
 
     private async Task NackAsync(params MessageContext<T>[] messages)
@@ -166,8 +166,15 @@ public class PulsarTopicConsumer<T> : ITopicConsumer<T> where T : ITopicMessage,
         if (_config.RedeliverFailedMessages)
             await Task.WhenAll(messageIds.Select(id => _consumer.NegativeAcknowledge(id)));
         else
-            await _consumer.AcknowledgeAsync(messageIds);
+            await AcknowledgeAllAsync(messageIds);
     }
+
+    /// <summary>
+    /// Issues every ack before awaiting any. The client's <c>AcknowledgeAsync(IEnumerable&lt;MessageId&gt;)</c>
+    /// overload awaits each ack in turn on a multi-topic consumer, which serializes a full batch.
+    /// </summary>
+    private Task AcknowledgeAllAsync(List<MessageId> messageIds) =>
+        Task.WhenAll(messageIds.Select(id => _consumer.AcknowledgeAsync(id)));
 
     /// <summary>
     /// Removes the messages from the unacked set on the calling thread, before anything is sent:
